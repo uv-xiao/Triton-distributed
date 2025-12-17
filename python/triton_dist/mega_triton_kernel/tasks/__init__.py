@@ -24,7 +24,7 @@
 ################################################################################
 from .linear import LinearTaskBuilder, MLPFC1TaskBuilder, QKVProjTaskBuilder, OProjTaskBuilder
 from .activation import SiLUMulUpTaskBuilder
-from .allreduce import AllReduceTaskBuilder
+from .allreduce import AllReduceTaskBuilder, AllReduceTwoShotTaskBuilder
 from .flash_decode import AttnSplitTaskBuilder, AttnCombineTaskBuilder
 from .norm import RMSNormTask, QKNormRopeUpdateKVCacheTaskBuilder, QKVPackQKNormRopeSplitVTaskBuilder
 from .elementwise import AddTaskBuilder
@@ -39,6 +39,7 @@ __all__ = [
     "OProjTaskBuilder",
     "SiLUMulUpTaskBuilder",
     "AllReduceTaskBuilder",
+    "AllReduceTwoShotTaskBuilder",
     "AttnSplitTaskBuilder",
     "AttnCombineTaskBuilder",
     "RMSNormTask",

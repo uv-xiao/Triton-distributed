@@ -32,7 +32,7 @@ from triton_dist.kernels.allreduce import AllReduceMethod
 from triton_dist.kernels.nvidia.allgather_gemm import AllGatherGEMMTensorParallelContext, get_auto_all_gather_method, ag_gemm
 from triton_dist.kernels.nvidia import create_gemm_rs_context, gemm_rs
 from triton_dist.utils import nvshmem_barrier_all_on_stream
-from triton_dist.kernels.nvidia.allreduce import (create_allreduce_ctx, all_reduce)
+from triton_dist.kernels.nvidia.allreduce import (create_allreduce_ctx, all_reduce, workspace_bytes_per_in_byte)
 from triton_dist.layers.nvidia import GemmARLayer
 
 try:
@@ -147,8 +147,12 @@ class TP_Attn:
 
     def _init_AR_ctx(self, max_M, method: AllReduceMethod, dtype=torch.bfloat16):
         self.ar_method = method
+        # Workspace size must account for the allreduce method's requirements
+        # OneShot: world_size * input_size, TwoShot: 2 * input_size, Multimem: 1 * input_size
+        input_nbytes = max_M * self.K * dtype.itemsize
+        workspace_multiplier = workspace_bytes_per_in_byte(self.world_size, method)
         self.ar_ctx = create_allreduce_ctx(
-            workspace_nbytes=max_M * self.K * dtype.itemsize, rank=self.rank, world_size=self.world_size,
+            workspace_nbytes=input_nbytes * workspace_multiplier, rank=self.rank, world_size=self.world_size,
             local_world_size=self.world_size,  # TODO(houqi.1993) does not support multiple nodes now.
         )
 

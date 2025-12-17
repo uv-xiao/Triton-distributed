@@ -170,6 +170,7 @@ CMD="${TORCHRUN} \
   $@"
 
 echo ${CMD}
+which torchrun
 ${CMD}
 
 ret=$?

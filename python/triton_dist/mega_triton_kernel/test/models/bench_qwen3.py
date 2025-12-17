@@ -65,7 +65,10 @@ def parse_args():
     parser.add_argument("--profile", default=False, action="store_true", help="enable profiling")
     parser.add_argument("--warmup", default=10, type=int, help="warmup iterations")
     parser.add_argument("--iters", default=20, type=int, help="perf iterations")
-    parser.add_argument("--allreduce_method", type=str, default="one_shot_multimem", choices=get_allreduce_methods())
+    parser.add_argument("--allreduce_method", type=str, default="two_shot", choices=get_allreduce_methods())
+    parser.add_argument("--mega_allreduce_method", type=str, default="auto",
+                        choices=["auto", "one_shot_multimem", "two_shot_multimem", "two_shot", "one_shot"],
+                        help="Allreduce method for MegaTritonKernel (auto will detect multicast support)")
 
     return parser.parse_args()
 
@@ -97,7 +100,8 @@ if __name__ == "__main__":
     model_config = ModelConfig(model_name=args.model, max_length=args.seq_len + 4, dtype=dtype, rank=RANK,
                                world_size=WORLD_SIZE, local_only=False)
     # mega kernel
-    builder = ModelBuilder(rank=RANK, world_size=WORLD_SIZE, local_world_size=LOCAL_WORLD_SIZE)
+    builder = ModelBuilder(rank=RANK, world_size=WORLD_SIZE, local_world_size=LOCAL_WORLD_SIZE,
+                           allreduce_method=args.mega_allreduce_method)
     mege_kernel_model = DenseModel(batch_size, model_config, builder, build_lm_head=True)
     mege_kernel_model.kv_cache.inc_offset(seq_len)
 
@@ -116,6 +120,7 @@ if __name__ == "__main__":
     model.set_fwd(mode='torch')
     torch_graph = make_cuda_graph(mempool, partial(model.inference, input_ids, position_ids, kv_cache, False))
 
+    # Create triton_dist CUDA graph
     model.set_fwd(mode='triton_dist_AR')
     triton_dist_graph = make_cuda_graph(mempool, partial(model.inference, input_ids, position_ids, kv_cache, False))
 
@@ -128,7 +133,6 @@ if __name__ == "__main__":
         nvshmem_barrier_all_on_stream(torch.cuda.current_stream())
         torch.cuda.synchronize()
 
-        torch.cuda.synchronize()
         _, dist_triton_perf = perf_func(triton_dist_graph.replay, iters=args.iters, warmup_iters=args.warmup)
         nvshmem_barrier_all_on_stream(torch.cuda.current_stream())
         torch.cuda.synchronize()
@@ -148,7 +152,7 @@ if __name__ == "__main__":
     dist_print(f"mega-kernel decode #{RANK}:", mega_kernel_perf, need_sync=True, allowed_ranks=list(range(WORLD_SIZE)))
     dist_print(
         "mega-kernel speedup:",
-        f"torch = {torch_eager_perf/mega_kernel_perf:.2f}x, torch + cudagraph = {torch_wi_graph_perf/mega_kernel_perf:.2f}, dist-triton = {dist_triton_perf/mega_kernel_perf:.2f}x",
+        f"torch = {torch_eager_perf/mega_kernel_perf:.2f}x, torch + cudagraph = {torch_wi_graph_perf/mega_kernel_perf:.2f}x, dist-triton = {dist_triton_perf/mega_kernel_perf:.2f}x",
         need_sync=True, allowed_ranks=list(range(WORLD_SIZE)))
 
     del torch_graph

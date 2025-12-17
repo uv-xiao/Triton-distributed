@@ -140,7 +140,7 @@ if [ "$download_model" = true ]; then
     while true; do
         echo "Attempting to download model: $MODEL_NAME (timeout: 120s)..."
         # Use timeout to prevent the script from hanging indefinitely.
-        timeout 120s huggingface-cli download "$MODEL_NAME"
+        timeout 1200s huggingface-cli download "$MODEL_NAME"
 
         EXIT_CODE=$?
 

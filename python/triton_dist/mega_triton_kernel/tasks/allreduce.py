@@ -22,7 +22,7 @@
 # SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 #
 ################################################################################
-from typing import List
+from typing import List, Tuple
 from .utils import cdiv
 import dataclasses
 from dataclasses import dataclass
@@ -72,6 +72,62 @@ class AllReduceTaskBuilder(TaskBuilderBase):
 
         cls.log(
             f"AllReduce Task: num_tiles = {num_tiles}, num_elements = {num_elements}, BLOCK_SIZE = {kernel_config.BLOCK_SIZE}, dependency = {dependency}"
+        )
+        tasks = []
+        for i in range(num_tiles):
+            tasks.append(
+                cls._create_task(layer_id, task_id, i, num_tiles, kernel_config, dependency, io_tensors, extra_params))
+        return tasks
+
+
+# Non-multicast allreduce using local reduce (for systems without NVLS/multicast support)
+# Uses the two_shot pattern from gemm_allreduce.py - each rank reads from all peers via symm_at
+@dataclass
+class AllReduceTwoShotConfig(ConfigBase):
+    BLOCK_SIZE: int = 1024
+    WORLD_SIZE: int = 8
+
+
+@dataclass
+class AllReduceTwoShotTask(TaskBase):
+    config: AllReduceTwoShotConfig
+
+    def extra_params_to_tuple(self) -> Tuple[int]:
+        # WORLD_SIZE is baked into config as constexpr in codegen
+        return ()
+
+
+def allreduce_two_shot_config_factory(**kwargs) -> AllReduceTwoShotConfig:
+    return dataclasses.replace(AllReduceTwoShotConfig(), **kwargs)
+
+
+def codegen_allreduce_two_shot(task: AllReduceTwoShotTask) -> str:
+    config: AllReduceTwoShotConfig = task.config
+
+    code = f"""
+allreduce_two_shot_task_compute(task_base_info, scoreboard, BLOCK_SIZE={config.BLOCK_SIZE}, WORLD_SIZE={config.WORLD_SIZE})
+"""
+    return code
+
+
+@registry.register_task(op_type="allreduce_two_shot", task_cls=AllReduceTwoShotTask, config_factory=allreduce_two_shot_config_factory,
+                        codegen_func=codegen_allreduce_two_shot)
+class AllReduceTwoShotTaskBuilder(TaskBuilderBase):
+
+    @classmethod
+    def _build_tasks_impl(cls, device_prop, layer_id: int, dependency: TaskDependency, io_tensors, extra_params,
+                          tile_wise=True) -> List[TaskBase]:
+        input, output = io_tensors[0][0], io_tensors[1][0]
+        num_elements = output.numel()
+        assert input.shape == output.shape and len(input.shape) == 1
+        assert num_elements * output.element_size() % 128 == 0
+        task_id = cls.get_task_id(layer_id)
+        world_size = extra_params.get("world_size", 8)
+        kernel_config = cls.create_config(WORLD_SIZE=world_size)
+        num_tiles = cdiv(num_elements, kernel_config.BLOCK_SIZE)
+
+        cls.log(
+            f"AllReduceNCCL Task: num_tiles = {num_tiles}, num_elements = {num_elements}, BLOCK_SIZE = {kernel_config.BLOCK_SIZE}, WORLD_SIZE = {kernel_config.WORLD_SIZE}, dependency = {dependency}"
         )
         tasks = []
         for i in range(num_tiles):

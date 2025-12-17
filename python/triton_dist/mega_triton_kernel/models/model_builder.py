@@ -35,7 +35,8 @@ from ..core.task_base import TaskBase, DeviceProp, TaskDependency, TaskIDManager
 from ..core.builder import TaskBuilderBase
 from ..core.graph import Graph
 from typing import List, Dict, Any
-from triton_dist.utils import nvshmem_create_tensor, nvshmem_free_tensor_sync
+from triton_dist.utils import nvshmem_create_tensor, nvshmem_free_tensor_sync, is_nvshmem_multimem_supported, NVSHMEM_SIGNAL_DTYPE
+from triton_dist.kernels.allreduce import AllReduceMethod
 from ..core.scheduler import enque_tasks
 from triton_dist.models.utils import logger
 from triton_dist.tools.profiler import alloc_profiler_buffer, export_to_perfetto_trace, reset_profiler_buffer, parse_to_tracks
@@ -86,7 +87,7 @@ def check_alignment(tensors):
 class ModelBuilder:
 
     def __init__(self, rank=0, world_size=1, local_world_size=1, num_warps=4, enable_profiling=False,
-                 enable_dep_opt=True, enable_runtime_scheduler=False):
+                 enable_dep_opt=True, enable_runtime_scheduler=False, allreduce_method="auto"):
         self.reset()
         self._registry = registry
         self._code_generator = CodeGenerator()
@@ -110,14 +111,46 @@ class ModelBuilder:
         assert self.world_size % self.local_world_size == 0
         assert self.world_size > 0 and self.local_world_size > 0
         self.all_symm_tensors = []
+
+        # Determine allreduce method
+        # Supported methods:
+        #   - one_shot_multimem: requires multicast (NVLS), uses multimem_ld_reduce_v4
+        #   - two_shot_multimem: requires multicast (NVLS), uses multimem for two-shot
+        #   - two_shot: local reduce via symm_at (no multicast required)
+        #   - one_shot: local reduce via symm_at (same as two_shot for megakernel)
+        if allreduce_method == "auto":
+            if is_nvshmem_multimem_supported():
+                self._allreduce_method = AllReduceMethod.OneShot_Multimem
+            else:
+                self._allreduce_method = AllReduceMethod.TwoShot
+        elif allreduce_method == "one_shot_multimem":
+            self._allreduce_method = AllReduceMethod.OneShot_Multimem
+        elif allreduce_method == "two_shot_multimem":
+            self._allreduce_method = AllReduceMethod.TwoShot_Multimem
+        elif allreduce_method == "two_shot":
+            self._allreduce_method = AllReduceMethod.TwoShot
+        elif allreduce_method == "one_shot":
+            self._allreduce_method = AllReduceMethod.OneShot
+        else:
+            raise ValueError(f"Unknown allreduce method: {allreduce_method}. "
+                           f"Supported: auto, one_shot_multimem, two_shot_multimem, two_shot, one_shot")
+
         if self.world_size > 1:
             self.barrier_all_intra_node_buf = self.create_symm_tensor([
                 world_size,
             ], torch.int32)
             self.barrier_all_intra_node_buf.zero_()
+            # For non-multicast allreduce, we need signal buffers
+            if self._allreduce_method not in [AllReduceMethod.OneShot_Multimem, AllReduceMethod.TwoShot_Multimem]:
+                # Signal buffer for synchronization (world_size * 2 for two-shot)
+                self._allreduce_signal_buf = self.create_symm_tensor([world_size * 2], NVSHMEM_SIGNAL_DTYPE)
+                self._allreduce_signal_buf.zero_()
+            else:
+                self._allreduce_signal_buf = None
             torch.distributed.barrier()
         else:
             self.barrier_all_intra_node_buf = None
+            self._allreduce_signal_buf = None
         self.logger = logger
         self._enable_profiling = enable_profiling
         self._enable_dep_opt = enable_dep_opt
@@ -476,20 +509,40 @@ class ModelBuilder:
             otherwise, the output may be wrong.
         """
         assert self.world_size > 1
-        if not is_multicast_ptr(input):
-            raise ValueError(
-                "The input tensor needs to be a symmetric buffer and AR is only supported in Hopper and later GPU architectures"
-            )
-        assert os.getenv("NVSHMEM_DISABLE_CUDA_VMM", "1") == "0"  # for multicast
         input = input.reshape(-1)
         output = output.reshape(-1)
         nbytes = input.numel() * input.element_size()
         assert nbytes % 128 == 0
         assert input.shape == output.shape and input.dtype == output.dtype
-        self.make_barrier_all_intra_node(wait_inputs=[input], layer_id=layer_id)
-        self._convert_op("allreduce", layer_id, [[input], [output]])
-        if not double_input_buffer:
-            self.make_barrier_all_intra_node(wait_inputs=[output], layer_id=layer_id)
+
+        if self._allreduce_method in [AllReduceMethod.OneShot_Multimem, AllReduceMethod.TwoShot_Multimem]:
+            # Multicast-based allreduce (requires NVLS support)
+            # Both one_shot_multimem and two_shot_multimem use the same multimem_ld_reduce_v4 kernel
+            if not is_multicast_ptr(input):
+                raise ValueError(
+                    "The input tensor needs to be a symmetric buffer and AR is only supported in Hopper and later GPU architectures. "
+                    "Try using allreduce_method='two_shot' or 'one_shot' for systems without multicast support."
+                )
+            assert os.getenv("NVSHMEM_DISABLE_CUDA_VMM", "1") == "0"  # for multicast
+            self.make_barrier_all_intra_node(wait_inputs=[input], layer_id=layer_id)
+            self._convert_op("allreduce", layer_id, [[input], [output]])
+            if not double_input_buffer:
+                self.make_barrier_all_intra_node(wait_inputs=[output], layer_id=layer_id)
+        elif self._allreduce_method in [AllReduceMethod.TwoShot, AllReduceMethod.OneShot]:
+            # Non-multicast allreduce using local reduce via symm_at
+            # Each rank reads from all peers' symmetric memory and reduces locally
+            # This matches the Consumer_Load pattern from gemm_allreduce.py
+            self.make_barrier_all_intra_node(wait_inputs=[input], layer_id=layer_id)
+            extra_params = {
+                "rank": self.rank,
+                "world_size": self.world_size,
+                "local_world_size": self.local_world_size,
+            }
+            self._convert_op("allreduce_two_shot", layer_id, [[input], [output]], extra_params)
+            if not double_input_buffer:
+                self.make_barrier_all_intra_node(wait_inputs=[output], layer_id=layer_id)
+        else:
+            raise ValueError(f"Unsupported allreduce method for megakernel: {self._allreduce_method}")
 
     def make_prefetch(self, weight: torch.tensor, layer_id=0):
         io_tensors = [[weight], []]
