@@ -45,9 +45,11 @@ def make_mega_kernel_src(tasks_dispatch_code: str, task_types_and_str: Dict[int,
     for k, v in task_types_and_str.items():
         max_task_type = max(max_task_type, k)
     scoreboard_wait_deps_task_type = max_task_type + 1
-    task_decoding_task_type = scoreboard_wait_deps_task_type + 1
+    task_fetch_task_type = scoreboard_wait_deps_task_type + 1
+    scoreboard_release_task_type = task_fetch_task_type + 1
     task_types_and_str[scoreboard_wait_deps_task_type] = "scoreboard_wait_deps"
-    task_types_and_str[task_decoding_task_type] = "task_decoding"
+    task_types_and_str[task_fetch_task_type] = "task_fetch"
+    task_types_and_str[scoreboard_release_task_type] = "scoreboard_release"
 
     enable_profiling = codegen_options.enable_profiling
     enalbe_task_prefetch = codegen_options.enalbe_task_prefetch
@@ -118,7 +120,7 @@ def MEGA_TRITON_KERNEL(
 
     WARP_SIZE: tl.constexpr = 32
     NUM_THREADS: tl.constexpr = num_warps * WARP_SIZE
-    scoreboard = Scoreboard(task_deps_ptr, INT_PER_DEPS, scoreboard_ptr, MAX_TASK_ID, MAX_NUM_TILES_PER_OP, tl.constexpr(1), NUM_THREADS)
+    scoreboard = Scoreboard(task_deps_ptr, INT_PER_DEPS, scoreboard_ptr, MAX_TASK_ID, MAX_NUM_TILES_PER_OP, tl.constexpr(1), NUM_THREADS, ENABLE_PROFILING=tl.constexpr({enable_profiling}), RELEASE_TASK_TYPE=tl.constexpr({scoreboard_release_task_type}))
     sm_id = tl.program_id(axis=0)
 
     {(
@@ -136,7 +138,9 @@ def MEGA_TRITON_KERNEL(
     if cur_task_idx >= num_tasks:
         return
 
+    {f"profiler = profiler.record(is_start=True, task_type={task_fetch_task_type})" if enable_profiling else ""}
     cur_task_base_info = FETCH_TASK(work_queues, cur_task_idx, INT_PER_TASK, NUM_SMS, MAX_NUM_TENSOR_DIMS, ENABLE_RUNTIME_SCHEDUER={enable_runtime_scheduler})
+    {f"profiler = profiler.record(is_start=False, task_type={task_fetch_task_type})" if enable_profiling else ""}
     nxt_task_base_info = cur_task_base_info
     nxt_task_idx = cur_task_idx
 
@@ -146,7 +150,9 @@ def MEGA_TRITON_KERNEL(
         f'''
         {'nxt_task_idx = tl.atomic_add(work_queue_start, 1, scope="gpu", sem="release")' if enable_runtime_scheduler else 'nxt_task_idx = cur_task_idx + 1'}
         if nxt_task_idx < num_tasks:
+            {"profiler = profiler.record(is_start=True, task_type=" + str(task_fetch_task_type) + ")" if enable_profiling else ""}
             nxt_task_base_info = FETCH_TASK(work_queues, nxt_task_idx, INT_PER_TASK, NUM_SMS, MAX_NUM_TENSOR_DIMS, ENABLE_RUNTIME_SCHEDUER={enable_runtime_scheduler})
+            {"profiler = profiler.record(is_start=False, task_type=" + str(task_fetch_task_type) + ")" if enable_profiling else ""}
         ''' if enalbe_task_prefetch else ''
         )}
 
@@ -168,7 +174,9 @@ def MEGA_TRITON_KERNEL(
         f'''
         {'cur_task_idx = tl.atomic_add(work_queue_start, 1, scope="gpu", sem="release")' if enable_runtime_scheduler else 'cur_task_idx = cur_task_idx + 1'}
         if cur_task_idx < num_tasks:
+            {"profiler = profiler.record(is_start=True, task_type=" + str(task_fetch_task_type) + ")" if enable_profiling else ""}
             cur_task_base_info = FETCH_TASK(work_queues, cur_task_idx, INT_PER_TASK, NUM_SMS, MAX_NUM_TENSOR_DIMS, ENABLE_RUNTIME_SCHEDUER={enable_runtime_scheduler})
+            {"profiler = profiler.record(is_start=False, task_type=" + str(task_fetch_task_type) + ")" if enable_profiling else ""}
         ''' if not enalbe_task_prefetch else
         '''
         cur_task_base_info = nxt_task_base_info

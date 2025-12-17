@@ -119,8 +119,6 @@ def zig_zag_scheduler(num_sms, megakernel_tasks):
         else:
             sm_wq_list[num_sms - 1 - idx % num_sms].append(task)
 
-    for idx, wq in enumerate(sm_wq_list):
-        print(f"len(wq) = {len(wq)}")
     return sm_wq_list
 
 

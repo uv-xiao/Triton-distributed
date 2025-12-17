@@ -96,9 +96,11 @@ class Scoreboard:
     TILE_READY_SIGNAL: tl.constexpr
     NUM_THREADS: tl.constexpr
     WARP_SIZE: tl.constexpr
+    ENABLE_PROFILING: tl.constexpr
+    RELEASE_TASK_TYPE: tl.constexpr
 
     def __init__(self, task_deps_ptr, INT_PER_DEPS, scoreboard_table, MAX_TASK_ID, MAX_NUM_TASK_PER_OP,
-                 TILE_READY_SIGNAL, NUM_THREADS):
+                 TILE_READY_SIGNAL, NUM_THREADS, ENABLE_PROFILING=tl.constexpr(False), RELEASE_TASK_TYPE=tl.constexpr(0)):
         self.task_deps_ptr = task_deps_ptr
         self.INT_PER_DEPS = INT_PER_DEPS
         self.scoreboard_table = scoreboard_table
@@ -107,6 +109,8 @@ class Scoreboard:
         self.TILE_READY_SIGNAL = TILE_READY_SIGNAL
         self.NUM_THREADS = NUM_THREADS
         self.WARP_SIZE = tl.constexpr(32)
+        self.ENABLE_PROFILING = ENABLE_PROFILING
+        self.RELEASE_TASK_TYPE = RELEASE_TASK_TYPE
 
     @triton.jit
     def wait_deps(self, task_base_info: TaskBaseInfo):
@@ -138,7 +142,7 @@ class Scoreboard:
         __syncthreads()
 
     @triton.jit
-    def release_tile(self, task_base_info: TaskBaseInfo, tile_id):
+    def release_tile(self, task_base_info: TaskBaseInfo, tile_id, profiler=None):
         sb_set_base_ptr = self.task_scoredboard_start(task_base_info)
         __syncthreads()  # ensure that `store` on all threads is finish
         thread_idx = tid(0)

@@ -37,7 +37,7 @@ from ..core.graph import Graph
 from typing import List, Dict, Any
 from triton_dist.utils import nvshmem_create_tensor, nvshmem_free_tensor_sync, is_nvshmem_multimem_supported, NVSHMEM_SIGNAL_DTYPE
 from triton_dist.kernels.allreduce import AllReduceMethod
-from ..core.scheduler import enque_tasks
+from ..core.scheduler import enque_tasks, SchedulingStrategy
 from triton_dist.models.utils import logger
 from triton_dist.tools.profiler import alloc_profiler_buffer, export_to_perfetto_trace, reset_profiler_buffer, parse_to_tracks
 
@@ -87,7 +87,8 @@ def check_alignment(tensors):
 class ModelBuilder:
 
     def __init__(self, rank=0, world_size=1, local_world_size=1, num_warps=4, enable_profiling=False,
-                 enable_dep_opt=True, enable_runtime_scheduler=False, allreduce_method="auto"):
+                 enable_dep_opt=True, enable_runtime_scheduler=False, allreduce_method="auto",
+                 scheduling_strategy="round_robin"):
         self.reset()
         self._registry = registry
         self._code_generator = CodeGenerator()
@@ -155,6 +156,11 @@ class ModelBuilder:
         self._enable_profiling = enable_profiling
         self._enable_dep_opt = enable_dep_opt
         self._enable_runtime_scheduler = enable_runtime_scheduler
+        # Convert string to SchedulingStrategy enum if needed
+        if isinstance(scheduling_strategy, str):
+            self._scheduling_strategy = SchedulingStrategy(scheduling_strategy)
+        else:
+            self._scheduling_strategy = scheduling_strategy
         self._codegen_options = CodeGenOptions(enable_profiling=enable_profiling,
                                                enable_runtime_scheduler=enable_runtime_scheduler)
         self.task_types_to_str = None
@@ -575,7 +581,7 @@ class ModelBuilder:
         else:
             num_sms = self.device_prop.NUM_SMS
         self.wq_tensor, self.num_tasks_tensor, self.scoreboard, self.task_deps_tensor = enque_tasks(
-            num_sms, megakernel_tasks, "round_robin", enable_dependency_opt=not self._enable_runtime_scheduler)
+            num_sms, megakernel_tasks, self._scheduling_strategy, enable_dependency_opt=not self._enable_runtime_scheduler)
         self.scoreboard = torch.zeros((self.max_layer_id + 1, self.max_task_id + 1, self.MAX_NUM_TILES_PER_OP),
                                       dtype=torch.int32, device=torch.cuda.current_device())
 
