@@ -54,7 +54,12 @@ def decode_tag(tag, num_groups):
 # adapt from flashinfer/flashinfer/profiler/__init__.py
 def export_to_perfetto_trace(profiler_buffer: torch.Tensor, task_names: List[str], file_name: str,
                              verbose: bool = False) -> None:
-    from tg4perfetto import TraceGenerator
+    try:
+        from tg4perfetto import TraceGenerator
+    except ImportError:
+        print(f"Warning: tg4perfetto module not found. Skipping trace export to {file_name}")
+        print("Install tg4perfetto to enable Perfetto trace export: pip install tg4perfetto")
+        return
 
     if not file_name.endswith(".perfetto-trace"):
         file_name = file_name + ".perfetto-trace"

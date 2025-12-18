@@ -18,6 +18,15 @@ The profiling framework provides detailed analysis of kernel execution, includin
 - **Schedule Time**: Task fetching from work queue
 - **Synchronization Time**: Scoreboard dependency waiting
 
+### Prerequisites
+
+For Perfetto trace export (optional), install `tg4perfetto`:
+```bash
+pip install tg4perfetto
+```
+
+Profiling runs without this dependency, but trace files won't be generated when using `--dump_trace`.
+
 ### Running the Profiler
 
 #### Single Scheduler Profiling
@@ -27,25 +36,34 @@ Profile with a specific scheduling strategy:
 ```bash
 # Round-robin scheduler
 HF_HUB_OFFLINE=1 NVSHMEM_BOOTSTRAP_UID_SOCK_IFNAME=lo NVSHMEM_DISABLE_CUDA_VMM=0 \
+NVSHMEM_SYMMETRIC_SIZE=16000000000 \
 bash ./scripts/launch.sh --nproc_per_node=8 \
 python/triton_dist/mega_triton_kernel/test/models/profile_qwen3.py \
 --model Qwen/Qwen3-32B --seq_len 512 --scheduler round_robin \
---mega_allreduce_method two_shot 2>&1
+--mega_allreduce_method two_shot
 
 # Zig-zag scheduler
 HF_HUB_OFFLINE=1 NVSHMEM_BOOTSTRAP_UID_SOCK_IFNAME=lo NVSHMEM_DISABLE_CUDA_VMM=0 \
+NVSHMEM_SYMMETRIC_SIZE=16000000000 \
 bash ./scripts/launch.sh --nproc_per_node=8 \
 python/triton_dist/mega_triton_kernel/test/models/profile_qwen3.py \
 --model Qwen/Qwen3-32B --seq_len 512 --scheduler zig_zag \
---mega_allreduce_method two_shot 2>&1
+--mega_allreduce_method two_shot
 
 # Dynamic (runtime) scheduler
 HF_HUB_OFFLINE=1 NVSHMEM_BOOTSTRAP_UID_SOCK_IFNAME=lo NVSHMEM_DISABLE_CUDA_VMM=0 \
+NVSHMEM_SYMMETRIC_SIZE=16000000000 \
 bash ./scripts/launch.sh --nproc_per_node=8 \
 python/triton_dist/mega_triton_kernel/test/models/profile_qwen3.py \
 --model Qwen/Qwen3-32B --seq_len 512 --scheduler dynamic \
---mega_allreduce_method two_shot 2>&1
+--mega_allreduce_method two_shot
 ```
+
+**Environment Variables:**
+- `HF_HUB_OFFLINE=1`: Use cached HuggingFace models (offline mode)
+- `NVSHMEM_BOOTSTRAP_UID_SOCK_IFNAME=lo`: Network interface for NVSHMEM bootstrap (use `lo` for single-node, `eth0` or appropriate interface for multi-node)
+- `NVSHMEM_DISABLE_CUDA_VMM=0`: Enable CUDA Virtual Memory Management
+- `NVSHMEM_SYMMETRIC_SIZE=16000000000`: NVSHMEM symmetric heap size (16GB, required for Qwen3-32B with seq_len=512)
 
 #### Compare All Schedulers
 
@@ -53,11 +71,14 @@ Run a comparison of all scheduling strategies:
 
 ```bash
 HF_HUB_OFFLINE=1 NVSHMEM_BOOTSTRAP_UID_SOCK_IFNAME=lo NVSHMEM_DISABLE_CUDA_VMM=0 \
+NVSHMEM_SYMMETRIC_SIZE=16000000000 \
 bash ./scripts/launch.sh --nproc_per_node=8 \
 python/triton_dist/mega_triton_kernel/test/models/profile_qwen3.py \
 --model Qwen/Qwen3-32B --seq_len 512 --compare_all \
---mega_allreduce_method two_shot 2>&1
+--mega_allreduce_method two_shot
 ```
+
+This will run profiling for all three schedulers (round_robin, zig_zag, dynamic) and output a comparison table.
 
 #### Dump Perfetto Traces
 
@@ -65,13 +86,16 @@ Generate trace files for visualization in Perfetto UI:
 
 ```bash
 HF_HUB_OFFLINE=1 NVSHMEM_BOOTSTRAP_UID_SOCK_IFNAME=lo NVSHMEM_DISABLE_CUDA_VMM=0 \
+NVSHMEM_SYMMETRIC_SIZE=16000000000 \
 bash ./scripts/launch.sh --nproc_per_node=8 \
 python/triton_dist/mega_triton_kernel/test/models/profile_qwen3.py \
 --model Qwen/Qwen3-32B --seq_len 512 --scheduler round_robin \
---mega_allreduce_method two_shot --dump_trace --profile_dir ./prof 2>&1
+--mega_allreduce_method two_shot --dump_trace --profile_dir ./prof
 ```
 
-Trace files will be saved to `./prof/` and can be viewed at [ui.perfetto.dev](https://ui.perfetto.dev/).
+Trace files will be saved to `./prof/MEGA_KERNEL_ROUND_ROBIN_RANK_*.perfetto-trace` and can be viewed at [ui.perfetto.dev](https://ui.perfetto.dev/).
+
+**Note**: Requires `tg4perfetto` to be installed. If not available, profiling will still run but traces won't be exported.
 
 ### Profiler Arguments
 
@@ -112,9 +136,43 @@ Overhead Breakdown:
   Task Fetch:              0.012 ms (2.6%)
 
 Detailed Task Breakdown (total across all SMs, ms):
+  MLPFC1Task                    :     94.938 ms
+  MLPFC2Task                    :     47.077 ms
+  scoreboard_wait_deps          :     7.403 ms
   ...
 ======================================================================
+
+Average Latency (round_robin): 12.345 ms
 ```
+
+### Troubleshooting
+
+#### Out of NVSHMEM Symmetric Heap Memory
+
+**Error**: `RuntimeError: Buffer size (X bytes) exceeds available space (0 bytes) in symmetric heap`
+
+**Solution**: Increase the symmetric heap size by setting the `NVSHMEM_SYMMETRIC_SIZE` environment variable:
+```bash
+HF_HUB_OFFLINE=1 NVSHMEM_BOOTSTRAP_UID_SOCK_IFNAME=lo NVSHMEM_DISABLE_CUDA_VMM=0 \
+NVSHMEM_SYMMETRIC_SIZE=32000000000 \
+bash ./scripts/launch.sh --nproc_per_node=8 \
+python/triton_dist/mega_triton_kernel/test/models/profile_qwen3.py \
+--model Qwen/Qwen3-32B --seq_len 512 --scheduler round_robin \
+--mega_allreduce_method two_shot
+```
+
+The default in `launch.sh` is 1GB. For Qwen3-32B with seq_len=512, use 16GB (16000000000). For larger models or longer sequences, you may need 32GB or more.
+
+#### Missing tg4perfetto for Trace Export
+
+**Error**: `ModuleNotFoundError: No module named 'tg4perfetto'`
+
+**Solution**: Install the dependency:
+```bash
+pip install tg4perfetto
+```
+
+Or omit the `--dump_trace` flag to run profiling without trace export. The profiling report will still be generated.
 
 ## Benchmarking
 
@@ -122,11 +180,14 @@ For performance benchmarking without detailed profiling:
 
 ```bash
 HF_HUB_OFFLINE=1 NVSHMEM_BOOTSTRAP_UID_SOCK_IFNAME=lo NVSHMEM_DISABLE_CUDA_VMM=0 \
+NVSHMEM_SYMMETRIC_SIZE=16000000000 \
 bash ./scripts/launch.sh --nproc_per_node=8 \
 python/triton_dist/mega_triton_kernel/test/models/bench_qwen3.py \
 --model Qwen/Qwen3-32B --seq_len 512 \
---allreduce_method two_shot --mega_allreduce_method two_shot 2>&1
+--allreduce_method two_shot --mega_allreduce_method two_shot
 ```
+
+The benchmarking script measures end-to-end latency without the overhead of intra-kernel profiling.
 
 ## Scheduling Strategies
 
