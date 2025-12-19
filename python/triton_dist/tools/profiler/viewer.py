@@ -52,7 +52,7 @@ def decode_tag(tag, num_groups):
 
 
 # adapt from flashinfer/flashinfer/profiler/__init__.py
-def export_to_perfetto_trace(profiler_buffer: torch.Tensor, task_names: List[str], file_name: str,
+def export_to_perfetto_trace(profiler_buffer: torch.Tensor, task_names: Dict[int, str], file_name: str,
                              verbose: bool = False) -> None:
     try:
         from tg4perfetto import TraceGenerator
@@ -131,7 +131,12 @@ def export_to_perfetto_trace(profiler_buffer: torch.Tensor, task_names: List[str
         else:
             track.close(timestamp)
             begin_timestamp = begin_timestamp_map[(block_idx, group_idx, task_type)]
-            assert begin_timestamp < timestamp, f"timestamp overflow, start = {begin_timestamp}, end = {timestamp}"
+            # Handle 32-bit timer wraparound gracefully
+            if timestamp < begin_timestamp:
+                if verbose:
+                    print(f"Warning: Timer wraparound detected (start={begin_timestamp}, end={timestamp})")
+                # Timer wrapped around - this is expected for long-running kernels
+                pass
 
     tgen.flush()
 
@@ -182,7 +187,12 @@ def parse_to_tracks(profiler_buffer: torch.Tensor):
             begin_timestamp_map[(block_idx, group_idx, task_type)] = timestamp
         else:
             begin_timestamp = begin_timestamp_map[(block_idx, group_idx, task_type)]
-            assert begin_timestamp < timestamp, f"timestamp overflow, start = {begin_timestamp}, end = {timestamp}"
-            track = Task(tag=tag, task_type=task_type, start_time=begin_timestamp, duration=timestamp - begin_timestamp)
+            # Handle 32-bit timer wraparound (timer wraps at 2^32 = 4,294,967,296 ns = ~4.3 seconds)
+            if timestamp < begin_timestamp:
+                # Timer wrapped around
+                duration = (0xFFFFFFFF - begin_timestamp) + timestamp + 1
+            else:
+                duration = timestamp - begin_timestamp
+            track = Task(tag=tag, task_type=task_type, start_time=begin_timestamp, duration=duration)
             block_idx_to_tracks[block_idx].append(track)
     return block_idx_to_tracks

@@ -31,7 +31,6 @@ __all__ = [
     "Profiler",
     "alloc_profiler_buffer",
     "export_to_perfetto_trace",
-    "alloc_profiler_buffer",
     "ProfilerBuffer",
     "reset_profiler_buffer",
     "parse_to_tracks",
