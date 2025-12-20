@@ -597,8 +597,16 @@ class ModelBuilder:
         spec.loader.exec_module(module)
         self._gen_kernel = module.MEGA_TRITON_KERNEL
         self.task_types_to_str = task_types_to_str
-        max_num_profile_slots = (self.wq_tensor.shape[0] + 4) * self.device_prop.NUM_SMS * 4
-        self.logger.log(f"max_num_profile_slots = {max_num_profile_slots}", level="debug")
+        # Each task generates multiple profiling entries:
+        # - task_fetch (start+end) = 2
+        # - scoreboard_wait_deps (start+end) = 2
+        # - actual task execution (start+end) = 2
+        # - scoreboard_release (start+end) = 2
+        # - wq_atomic_add (start+end, for dynamic scheduling) = 2
+        # Total: up to 10 entries per task
+        # We use 12x multiplier for safety margin
+        max_num_profile_slots = (self.wq_tensor.shape[0] + 4) * self.device_prop.NUM_SMS * 12
+        self.logger.log(f"max_num_profile_slots = {max_num_profile_slots} (num_tasks={self.wq_tensor.shape[0]}, num_sms={self.device_prop.NUM_SMS})", level="debug")
         if self._enable_profiling:
             self.profile_buf = alloc_profiler_buffer(max_num_profile_slots)
         else:
