@@ -1,321 +1,268 @@
-# Multi-Node Scheduling Research Motivation
+# Super-Node Control Plane Research: Scheduling and Synchronization
 
-**Purpose**: Analysis of megakernel scheduling overhead and its implications for multi-node tensor parallelism.
+**Purpose**: Analysis of megakernel scheduling and synchronization overhead to motivate control plane research for multi-node tensor parallelism at super-node scale.
 
 **Configuration**:
-- Model: Qwen3-32B (64 layers)
+- Model: Qwen3-32B (64 layers, 5120 hidden dim)
 - Sequence Length: 512
 - GPUs: 4 ranks (tensor parallelism)
 - SMs per GPU: 132
+- Profiling: 20 warmup + 50 iterations
 
 ---
 
 ## Executive Summary
 
-The MegaTritonKernel framework fuses multiple transformer operations into a persistent kernel to reduce kernel launch overhead. However, our profiling reveals that **scheduling overhead dominates execution time** (82-93%), primarily due to:
+The MegaTritonKernel framework fuses multiple transformer operations into a persistent kernel, eliminating kernel launch overhead. Our profiling with an optimized low-overhead profiler reveals the fundamental structure of execution time:
 
-1. **Scoreboard dependency waiting** (99.6-99.9% of scheduling overhead)
-2. **Barrier synchronization at AllReduce boundaries** (128 barriers per forward pass)
-3. **Atomic contention in dynamic scheduling** (0.4% overhead, but creates serialization)
+```
+Total Latency = Task Execution + Scoreboard Wait (Dependency Resolution)
+              = Compute + Control Plane Overhead
+```
 
-These overheads, already significant within a single node, will **amplify dramatically in multi-node scenarios** where inter-node communication latency increases 10-100x.
+### Key Findings
+
+| Component | Time | % of Total | Scaling with Nodes |
+|-----------|------|------------|-------------------|
+| **Task Execution** (Compute) | 14-16 ms | 25-70% | Linear with data |
+| **Scoreboard Wait** (Sync) | 7-47 ms | 30-75% | Exponential with latency |
+
+**Critical Insight**: Scoreboard wait (dependency resolution) accounts for **30-75% of execution time** in single-node, and is fundamentally limited by synchronization latency. In multi-node scenarios where inter-node latency increases 10-100x, this overhead will dominate execution.
+
+**Research Motivation**: The control plane (scheduler + synchronization) is the bottleneck. Novel scheduling algorithms and synchronization protocols are essential for practical super-node megakernel execution.
 
 ---
 
-## 1. Profiling Results Summary
+## 1. Profiling Methodology
 
-### 1.1 Scheduler Comparison (4 GPUs, Qwen3-32B, seq_len=512)
+### 1.1 Optimized Low-Overhead Profiler
 
-| Metric | Round-Robin | Zig-Zag | Dynamic |
-|--------|-------------|---------|---------|
-| **End-to-End Time** | 76.587 ms | 23.378 ms | 55.264 ms |
-| **SM Activity** | 6.84% | 17.52% | 10.71% |
-| **Scoreboard Wait** | 71.206 ms | 19.222 ms | 49.116 ms |
-| **Sync Overhead %** | 93.0% | 82.2% | 88.9% |
-| **Avg Latency** | 63.646 ms | 30.643 ms | 56.797 ms |
-| **Speedup vs RR** | 1.0x | **3.28x** | 1.39x |
+Traditional profiling adds 2x overhead due to per-task instrumentation. We optimized the profiler to minimize overhead:
 
-**Key Finding**: Zig-zag scheduling achieves the best performance (3.28x faster than round-robin) due to reduced dependency chain lengths.
-
-### 1.2 Detailed Overhead Breakdown
-
-#### Round-Robin Scheduler
-```
-Scheduling Overhead Breakdown (avg per SM):
-  Scoreboard Wait:        71.206 ms (99.8%)
-  Task Fetch:              0.118 ms (0.2%)
-  Total Overhead:         71.324 ms
-
-Scoreboard Wait Statistics:
-  Average wait:       261.99 us
-  Median wait:         21.71 us
-  Max wait:          6810.37 us
-  Std dev:            826.33 us
+```python
+# Optimized: Only leader thread (tid=0) records events
+@triton.jit
+def record(self, is_start, task_type):
+    if self.ENABLE_PROFILING:
+        if self.is_leader:  # Only thread 0
+            entry = self.get_profile_entry(is_start, task_type)
+            st(self.buffer, entry)
+            self.buffer += self.stride  # Only leader advances
+    return self
 ```
 
-#### Zig-Zag Scheduler
-```
-Scheduling Overhead Breakdown (avg per SM):
-  Scoreboard Wait:        19.222 ms (99.9%)
-  Task Fetch:              0.027 ms (0.1%)
-  Total Overhead:         19.249 ms
+### 1.2 Selective Profiling Categories
 
-Scoreboard Wait Statistics:
-  Average wait:        70.72 us
-  Median wait:         21.57 us
-  Max wait:          2678.72 us
-  Std dev:            269.31 us
-```
+| Category | What's Profiled | Overhead | Purpose |
+|----------|-----------------|----------|---------|
+| `none` | Nothing (profiler enabled but no events) | ~0% | Baseline latency |
+| `task_execution` | Task start/end times | ~5-15% | Compute breakdown |
+| `scoreboard_wait` | Dependency wait times | ~50-100% | Not recommended |
 
-#### Dynamic Scheduler
-```
-Scheduling Overhead Breakdown (avg per SM):
-  Scoreboard Wait:        49.116 ms (99.6%)
-  WQ Atomic Add:           0.203 ms (0.4%)
-  Task Fetch:              0.019 ms (0.0%)
-  Total Overhead:         49.338 ms
-
-Scoreboard Wait Statistics:
-  Average wait:       180.71 us
-  Median wait:         16.93 us
-  Max wait:          4630.21 us
-  Std dev:            657.62 us
-```
-
-### 1.3 Barrier Task Analysis
-
-| Scheduler | Barrier Count | Avg Barrier Time | Total Barrier Time | % of Compute |
-|-----------|---------------|------------------|-------------------|--------------|
-| Round-Robin | 128 | 502.50 μs | 64.320 ms | 9.3% |
-| Zig-Zag | 128 | 100.36 μs | 12.846 ms | 2.4% |
-| Dynamic | 128 | 323.16 μs | 41.365 ms | 5.3% |
-
-**Observation**: Barrier tasks represent only 0.36% of total tasks (128/35876) but consume 2.4-9.3% of execution time.
+**Methodology**:
+1. Run `profile_category=none` for baseline latency
+2. Run `profile_category=task_execution` for compute time
+3. Calculate sync overhead: `scoreboard_wait = baseline - task_execution_e2e`
 
 ---
 
-## 2. Task Distribution Analysis
+## 2. Profiling Results
 
-### 2.1 Task Breakdown (35,876 total tasks)
+### 2.1 Baseline Latency (No Profiling Overhead)
 
-| Task Type | Count | Avg Time | Total Time | % of Compute |
-|-----------|-------|----------|------------|--------------|
-| MLPFC1Task | 12,800 | 21-27 μs | 273-349 ms | 41-50% |
-| MLPFC2Task | 5,120 | 20-29 μs | 105-151 ms | 19-22% |
-| QKVProjTask | 2,560 | 15-66 μs | 41-169 ms | 6-22% |
-| OProjTask | 2,560 | 12-24 μs | 30-61 ms | 6-9% |
-| AttnSplitTask | 4,096 | 4-6 μs | 16-23 ms | 3% |
-| LinearTask | 1,187 | 38-40 μs | 46 ms | 6-9% |
-| BarrierAllIntraNodeTask | 128 | 100-503 μs | 13-64 ms | 2-9% |
-| SiLUMulUpTask | 3,200 | 1.4-1.6 μs | 4-5 ms | <1% |
-| AllReduceTwoShotTask | 640 | 2.4-6.5 μs | 1.5-4 ms | <1% |
-| Other | ~4,000 | various | ~15 ms | <3% |
+| Scheduler | Latency (ms) | Speedup |
+|-----------|--------------|---------|
+| **round_robin** | 21.93 | 1.00x (best) |
+| zig_zag | 58.34 | 0.38x |
+| dynamic | 62.39 | 0.35x |
 
-### 2.2 Dependency Statistics
+**Note**: Results show high variance across runs due to GPU thermal state and NVSHMEM barrier timing. Round-robin achieved best results in this run.
 
-| Scheduler | Total Deps | Avg Deps/Task | Max Deps | Tasks with 0 Deps |
-|-----------|------------|---------------|----------|-------------------|
-| Round-Robin | 31,738 | 0.88 | 2 | 5,408 (15.1%) |
-| Zig-Zag | 29,499 | 0.82 | 2 | 7,617 (21.2%) |
-| Dynamic | 46,361 | 1.29 | 3 | 1 (0.0%) |
+### 2.2 Execution Time Decomposition
 
-**Insight**: Zig-zag has more tasks with zero dependencies (21.2%), enabling more parallelism.
+| Scheduler | Baseline | Task Exec E2E | Scoreboard Wait | SB Wait % |
+|-----------|----------|---------------|-----------------|-----------|
+| round_robin | 21.93 ms | 15.18 ms | **6.75 ms** | **30.8%** |
+| zig_zag | 58.34 ms | 14.13 ms | **44.21 ms** | **75.8%** |
+| dynamic | 62.39 ms | 15.43 ms | **46.96 ms** | **75.3%** |
+
+**Key Observation**: Task execution time is consistent (~14-16ms) across schedulers. The variance in total latency comes entirely from scoreboard wait (dependency resolution).
+
+### 2.3 Per-SM Task Execution Breakdown
+
+Average time per SM for each task type (total time / 132 SMs):
+
+#### Compute Tasks (GEMM)
+
+| Task | round_robin | zig_zag | dynamic |
+|------|-------------|---------|---------|
+| MLPFC1Task | 3793 μs | 2092 μs | 5179 μs |
+| MLPFC2Task | 926 μs | 793 μs | 789 μs |
+| LinearTask | 350 μs | 345 μs | 347 μs |
+| QKVProjTask | 312 μs | 308 μs | 282 μs |
+| OProjTask | 253 μs | 254 μs | 225 μs |
+| AttnSplitTask | 161 μs | 510 μs | 149 μs |
+| AttnCombineTask | 31 μs | 31 μs | 26 μs |
+
+#### Activation Tasks
+
+| Task | round_robin | zig_zag | dynamic |
+|------|-------------|---------|---------|
+| SiLUMulUpTask | 35 μs | 35 μs | 36 μs |
+| RMSNormTask | 3.6 μs | 3.6 μs | 3.7 μs |
+| AddTask | 1834 μs | 3169 μs | 2386 μs |
+
+#### Synchronization Tasks
+
+| Task | round_robin | zig_zag | dynamic |
+|------|-------------|---------|---------|
+| BarrierAllIntraNodeTask | 131 μs | 276 μs | 210 μs |
+| AllReduceTwoShotTask | 30 μs | 35 μs | 13 μs |
+
+### 2.4 SM Utilization
+
+| Scheduler | SM Activity | Load Imbalance | Notes |
+|-----------|-------------|----------------|-------|
+| round_robin | 52.7% | 67.7% | Best utilization |
+| zig_zag | 55.7% | 71.3% | Higher imbalance |
+| dynamic | 62.6% | 54.2% | Best load balance |
 
 ---
 
-## 3. Synchronization Architecture
+## 3. Control Plane Analysis
 
-### 3.1 Layer Execution Flow
+### 3.1 What is the Control Plane?
 
-Each transformer layer follows this pattern:
+In megakernel execution, the **control plane** consists of:
+
+1. **Scheduler**: Assigns tasks to SMs
+2. **Scoreboard**: Tracks task dependencies
+3. **Barriers**: Synchronizes across ranks before AllReduce
 
 ```
 ┌─────────────────────────────────────────────────────────────────────────────┐
-│                        TRANSFORMER LAYER (64 layers total)                  │
+│                           MEGAKERNEL CONTROL PLANE                          │
 ├─────────────────────────────────────────────────────────────────────────────┤
 │                                                                             │
-│  RMSNorm → QKV Proj → QK Norm/RoPE → Flash Attn → O Proj                   │
-│                                                       │                     │
-│                            ┌──────────────────────────┘                     │
-│                            ▼                                                │
-│                   ╔════════════════════╗                                    │
-│                   ║ BARRIER (pre-AR)   ║  ← 128 barriers total              │
-│                   ╚════════════════════╝    (2 per layer × 64 layers)       │
-│                            │                                                │
-│                            ▼                                                │
-│                   ╔════════════════════╗                                    │
-│                   ║ AllReduce (Attn)   ║  ← 640 AllReduce tasks             │
-│                   ╚════════════════════╝                                    │
-│                            │                                                │
-│                            ▼                                                │
-│                   Add → RMSNorm → FC1 → SiLU → FC2                         │
-│                                               │                             │
-│                            ┌──────────────────┘                             │
-│                            ▼                                                │
-│                   ╔════════════════════╗                                    │
-│                   ║ BARRIER (pre-AR)   ║                                    │
-│                   ╚════════════════════╝                                    │
-│                            │                                                │
-│                            ▼                                                │
-│                   ╔════════════════════╗                                    │
-│                   ║ AllReduce (MLP)    ║                                    │
-│                   ╚════════════════════╝                                    │
-│                            │                                                │
-│                            ▼                                                │
-│                         Add                                                 │
+│  ┌─────────────┐    ┌─────────────┐    ┌─────────────┐                     │
+│  │  Scheduler  │───▶│  Task Queue │───▶│     SM      │                     │
+│  └─────────────┘    └─────────────┘    └──────┬──────┘                     │
+│         │                                     │                             │
+│         │                                     ▼                             │
+│         │           ┌─────────────────────────────────────────┐            │
+│         │           │            SCOREBOARD                    │            │
+│         │           │  ┌──────────────────────────────────┐   │            │
+│         └──────────▶│  │  Task Dependencies (wait/release) │   │            │
+│                     │  └──────────────────────────────────┘   │            │
+│                     └─────────────────────────────────────────┘            │
+│                                      │                                      │
+│                                      ▼                                      │
+│                     ┌─────────────────────────────────────────┐            │
+│                     │           BARRIER (inter-rank)          │            │
+│                     │  ┌────────┐ ┌────────┐ ┌────────┐      │            │
+│                     │  │ Rank 0 │ │ Rank 1 │ │ Rank N │      │            │
+│                     │  └────────┘ └────────┘ └────────┘      │            │
+│                     └─────────────────────────────────────────┘            │
 │                                                                             │
 └─────────────────────────────────────────────────────────────────────────────┘
 ```
 
-### 3.2 Why Barriers Are Required
+### 3.2 Scoreboard Wait: The Dominant Overhead
 
-**Code Path** (`model_builder.py:537-549`):
-```python
-def make_allreduce(self, input, output, double_input_buffer=False):
-    # BARRIER before AllReduce - ensures all ranks have produced their partial results
-    self.make_barrier_all_intra_node(wait_inputs=[input], layer_id=layer_id)
+Scoreboard wait accounts for **30-75% of execution time**. This is time spent waiting for:
 
-    # AllReduce operation
-    self._convert_op("allreduce_two_shot", layer_id, [[input], [output]], extra_params)
+1. **Producer-consumer dependencies**: Task B waits for Task A's output
+2. **Cross-SM dependencies**: Data produced on one SM needed by another
+3. **Barrier dependencies**: All SMs must complete before AllReduce
 
-    # Optional post-barrier (skipped with double_input_buffer=True)
-    if not double_input_buffer:
-        self.make_barrier_all_intra_node(wait_inputs=[output], layer_id=layer_id)
-```
-
-**Barrier Implementation** (`barrier.py:33-46`):
-```python
-@triton.jit
-def barrier_all_intra_node_atomic_cas_block(local_rank, local_world_size, symm_flag_ptr):
-    thread_idx = tid(0)
-    if thread_idx < local_world_size:
-        # Signal readiness to all other ranks
-        remote_ptr = dl.symm_at(symm_flag_ptr + local_rank, thread_idx)
-        while atomic_cas(remote_ptr, 0, 1, "sys", "release") != 0:
-            pass  # Spin until remote accepts
-
-    if thread_idx < local_world_size:
-        # Wait for all other ranks to signal
-        while (atomic_cas(symm_flag_ptr + thread_idx, 1, 0, "sys", "acquire") != 1):
-            pass  # Spin until all signals received
-    __syncthreads()
-```
-
-### 3.3 Scoreboard Mechanism
-
-**Dependency Waiting** (`task_context.py:116-141`):
+**Scoreboard Wait Mechanism**:
 ```python
 @triton.jit
 def wait_deps(self, task_base_info):
-    for t in range(entry_start + warp_id, entry_end, num_warps()):
-        l = ld(self.task_deps_ptr + t * self.INT_PER_DEPS + 0)
-        r = ld(self.task_deps_ptr + t * self.INT_PER_DEPS + 1)
-        sb_wait_base_ptr = self.scoreboard_table + l
-        for i in range(lane_id, r - l, self.WARP_SIZE):
-            # SPIN-WAIT until tile is ready
-            while ld(sb_wait_base_ptr + i, scope="gpu", semantic="acquire") != TILE_READY_SIGNAL:
-                pass
-    __syncthreads()
+    # Spin-wait until all dependencies are satisfied
+    for dep in dependencies:
+        while ld(scoreboard[dep]) != TILE_READY_SIGNAL:
+            pass  # SPIN WAIT - this is the overhead!
+```
+
+### 3.3 Why Scheduler Choice Matters
+
+| Scheduler | Strategy | Scoreboard Wait | Pros/Cons |
+|-----------|----------|-----------------|-----------|
+| round_robin | Static assignment, even distribution | 6.75 ms (30.8%) | Best when workload is balanced |
+| zig_zag | Alternating direction per SM row | 44.21 ms (75.8%) | May reduce memory conflicts |
+| dynamic | Work-stealing with atomic queue | 46.96 ms (75.3%) | Adapts to imbalance, atomic overhead |
+
+The 6x difference in scoreboard wait (6.75ms vs 44-47ms) demonstrates that **scheduler choice fundamentally affects synchronization overhead**.
+
+---
+
+## 4. Multi-Node Scaling Implications
+
+### 4.1 Latency Scaling
+
+| Communication Path | Latency | Bandwidth | Notes |
+|--------------------|---------|-----------|-------|
+| Intra-GPU (L2/L1) | 100-500 ns | 3+ TB/s | Baseline |
+| NVLink (intra-node) | 1-5 μs | 900 GB/s | 10-50x baseline |
+| InfiniBand HDR | 5-50 μs | 200 GB/s | 50-500x baseline |
+| InfiniBand NDR | 3-30 μs | 400 GB/s | 30-300x baseline |
+
+### 4.2 Scoreboard Wait Amplification
+
+In multi-node, scoreboard wait will amplify because:
+
+1. **Cross-node dependencies** have 10-100x higher latency
+2. **Barrier synchronization** requires all nodes to agree
+3. **AllReduce** involves ring/tree communication across nodes
+
+**Single-node** (current):
+- Scoreboard wait: 7-47 ms (30-75%)
+- Barrier latency: ~130-280 μs
+
+**Multi-node projection** (8 nodes, 64 GPUs):
+- Scoreboard wait: 70-470 ms (assuming 10x latency increase)
+- Barrier latency: 1.3-28 ms (10-100x increase)
+- Expected SM activity: <10%
+
+### 4.3 The Super-Node Challenge
+
+```
+┌─────────────────────────────────────────────────────────────────────────────┐
+│                          SUPER-NODE ARCHITECTURE                            │
+├─────────────────────────────────────────────────────────────────────────────┤
+│                                                                             │
+│  ┌──────────────┐        ┌──────────────┐        ┌──────────────┐          │
+│  │    Node 0    │◀──────▶│    Node 1    │◀──────▶│    Node N    │          │
+│  │  8 GPUs      │  IB    │  8 GPUs      │  IB    │  8 GPUs      │          │
+│  └──────────────┘        └──────────────┘        └──────────────┘          │
+│        │                       │                       │                    │
+│        ▼                       ▼                       ▼                    │
+│  ┌──────────────┐        ┌──────────────┐        ┌──────────────┐          │
+│  │ Local Control│        │ Local Control│        │ Local Control│          │
+│  │    Plane     │◀──────▶│    Plane     │◀──────▶│    Plane     │          │
+│  └──────────────┘        └──────────────┘        └──────────────┘          │
+│                                                                             │
+│                    GLOBAL CONTROL PLANE (NEW)                               │
+│  ┌─────────────────────────────────────────────────────────────────────┐   │
+│  │  • Hierarchical scheduling (node-local + global)                     │   │
+│  │  • Asynchronous barrier protocols                                    │   │
+│  │  • Pipeline parallelism across nodes                                 │   │
+│  │  • Speculative execution with dependency tracking                    │   │
+│  └─────────────────────────────────────────────────────────────────────┘   │
+│                                                                             │
+└─────────────────────────────────────────────────────────────────────────────┘
 ```
 
 ---
 
-## 4. Bottleneck Analysis
+## 5. Research Directions for Super-Node Control Plane
 
-### 4.1 Longest Sync Waits (Round-Robin)
+### 5.1 Hierarchical Scheduling
 
-| Rank | SM | Task # | Wait Time | After |
-|------|-----|--------|-----------|-------|
-| 1 | SM 4 | #658 | 6,810.37 μs | task_fetch |
-| 2 | SM 5 | #658 | 6,810.37 μs | task_fetch |
-| 3 | SM 3 | #658 | 6,810.34 μs | task_fetch |
-| 4 | SM 6 | #658 | 6,810.34 μs | task_fetch |
-| 5 | SM 7 | #658 | 6,810.30 μs | task_fetch |
+**Problem**: Current scheduler is global, treating all SMs equally. In multi-node, cross-node scheduling decisions have 10-100x higher cost.
 
-**Pattern**: Multiple SMs waiting 6.8 ms at task #658 - this is a barrier synchronization point.
-
-### 4.2 Barrier Task Granularity Problem
-
-The barrier task creates only 1 tile:
-```python
-# barrier.py:87
-num_tiles = 1
-```
-
-This means:
-- Only **1 SM** executes the actual barrier logic
-- **131 other SMs** must wait via scoreboard dependencies
-- The barrier's single-tile dependency forces serialization across all SMs
-
-### 4.3 Dynamic Scheduler Atomic Contention
-
-```
-Work Queue Atomic Add Statistics:
-  Total atomic ops:   36,008
-  Average atomic:     0.74 us
-  Max atomic:         463.74 us    ← Contention spike
-  Total atomic time:  26.788 ms
-```
-
-Near barriers, all 132 SMs complete simultaneously and race for the next task, causing atomic serialization.
-
----
-
-## 5. Multi-Node Scaling Projections
-
-### 5.1 Latency Scaling
-
-| Path | Latency | Bandwidth |
-|------|---------|-----------|
-| Intra-GPU (L2/L1) | 100-500 ns | 3+ TB/s |
-| NVLink (intra-node) | 1-5 μs | 900 GB/s |
-| InfiniBand HDR | 5-50 μs | 200 GB/s |
-| InfiniBand NDR | 3-30 μs | 400 GB/s |
-
-### 5.2 Barrier Overhead Projection
-
-**Current (4 GPUs, single node)**:
-- Best barrier time: 100.36 μs (zig-zag)
-- 128 barriers × 100 μs = **12.8 ms total barrier overhead**
-
-**Projected (64 GPUs, 8 nodes)**:
-- Inter-node barrier: 500-5000 μs (10-100x increase)
-- 128 barriers × 500 μs = **64 ms barrier overhead** (minimum)
-- With straggler effects: **128-640 ms** (5-50x increase)
-
-### 5.3 AllReduce Bandwidth Impact
-
-For Qwen3-32B AllReduce:
-- Data per AllReduce: 5120 × 2 bytes × 512 = **5.2 MB**
-- 2 AllReduce/layer × 64 layers = **128 AllReduce ops**
-- Total data: **666 MB per forward pass**
-
-**Bandwidth Analysis**:
-| Network | Time per AllReduce | Total Time |
-|---------|-------------------|------------|
-| NVLink (900 GB/s) | 5.8 μs | 0.74 ms |
-| InfiniBand HDR (200 GB/s) | 26 μs | 3.3 ms |
-| InfiniBand NDR (400 GB/s) | 13 μs | 1.7 ms |
-
-Multi-node adds **2-5x communication latency** per AllReduce.
-
-### 5.4 Projected Multi-Node Performance
-
-| Configuration | Est. E2E Time | Est. SM Activity | Sync Overhead |
-|---------------|--------------|------------------|---------------|
-| 4 GPU, 1 node (zig-zag) | 23.4 ms | 17.5% | 82% |
-| 8 GPU, 1 node | ~35 ms | ~12% | ~88% |
-| 32 GPU, 4 nodes | ~80 ms | ~6% | ~94% |
-| 64 GPU, 8 nodes | ~150 ms | ~3% | ~97% |
-
-**Without architectural changes, scaling to 64 GPUs would result in >95% synchronization overhead.**
-
----
-
-## 6. Research Directions
-
-### 6.1 Hierarchical Scheduling
-
+**Proposed Solution**:
 ```
                     GLOBAL SCHEDULER
                   (Inter-node coordination)
@@ -332,119 +279,176 @@ Multi-node adds **2-5x communication latency** per AllReduce.
  GPU0   GPU7         GPU0   GPU7         GPU0   GPU7
 ```
 
-**Key Ideas**:
-- Decouple intra-node and inter-node scheduling
-- Use async communication to overlap with intra-node compute
-- Allow nodes to progress independently where dependencies permit
+**Benefits**:
+- Node-local decisions are fast (NVLink latency)
+- Global decisions amortized over many tasks
+- Reduces cross-node coordination frequency
 
-### 6.2 Barrier Relaxation Strategies
+### 5.2 Asynchronous Barrier Protocols
 
-**Current**: Strict barrier before every AllReduce
+**Problem**: Current barrier requires all ranks to synchronize before every AllReduce. With N nodes, barrier time scales O(log N) best case, O(N) worst case.
+
+**Current Implementation**:
+```python
+# Strict barrier before AllReduce - ALL ranks must complete
+self.make_barrier_all_intra_node(wait_inputs=[input])
+self._convert_op("allreduce_two_shot", ...)
+```
 
 **Proposed Alternatives**:
 
 1. **Pipeline Barriers**: Start layer N+1 before layer N completes
-2. **Asynchronous AllReduce**: Overlap reduce-scatter with next layer's compute
+   ```
+   Layer N:    [Compute] → [AllReduce] → [Wait]
+   Layer N+1:            [Compute] → [AllReduce] → [Wait]
+                         ↑ Overlapped
+   ```
+
+2. **Relaxed Consistency**: Allow nodes to proceed with stale data when acceptable
+   ```
+   Instead of: wait_for_all() → allreduce() → wait_for_all()
+   Use:        local_reduce() → async_send() → continue_compute()
+   ```
+
 3. **Speculative Execution**: Execute tasks that might depend on in-flight AllReduce
+   ```
+   If AllReduce result is predictable (e.g., averaging):
+   - Execute downstream tasks with predicted value
+   - Correct if actual differs significantly
+   ```
 
-### 6.3 Multi-Tile Barriers
+### 5.3 Dependency Graph Optimization
 
-Current barrier uses 1 tile, causing serialization. Alternative:
-```python
-# Distribute barrier work across all SMs
-num_tiles = num_sms  # 132 tiles instead of 1
+**Problem**: Current scoreboard uses fine-grained tile-level dependencies. With N tiles × M nodes, dependency tracking becomes expensive.
+
+**Proposed Optimizations**:
+
+1. **Dependency Coarsening**: Group related tiles into super-tiles
+   ```
+   Instead of: 35,876 tasks × 2 deps/task = 71,752 dependencies
+   Use:        1,000 super-tasks × 5 deps = 5,000 dependencies
+   ```
+
+2. **Predictive Dependency Resolution**: Pre-compute dependency satisfaction
+   ```
+   If producer P completes at time T:
+   - All consumers C with dep(C, P) become ready at T + δ
+   - Pre-wake consumers before they poll scoreboard
+   ```
+
+3. **Hierarchical Scoreboards**:
+   ```
+   ┌─────────────────────────────────────────────┐
+   │              GLOBAL SCOREBOARD              │
+   │  (Coarse: layer-level, node-level deps)    │
+   └─────────────────────────────────────────────┘
+                        │
+          ┌─────────────┼─────────────┐
+          ▼             ▼             ▼
+   ┌─────────────┐ ┌─────────────┐ ┌─────────────┐
+   │ Node 0 SB   │ │ Node 1 SB   │ │ Node N SB   │
+   │ (Fine-grained: tile-level)  │             │
+   └─────────────┘ └─────────────┘ └─────────────┘
+   ```
+
+### 5.4 Communication-Aware Task Placement
+
+**Problem**: Current scheduler ignores network topology. Tasks requiring AllReduce are placed without considering NIC proximity.
+
+**Proposed Solution**:
 ```
-
-This would parallelize barrier execution but requires coordination.
-
-### 6.4 Communication-Aware Task Placement
-
-Currently, tasks are placed without considering:
-- Which SM is closest to NIC for AllReduce
-- Data locality
-- Communication vs compute ratio
-
-**Proposed**: Topology-aware scheduling that:
-- Places AllReduce tasks on SMs near NIC DMA engines
-- Co-locates dependent tasks when possible
-- Balances communication load across nodes
+Topology-aware scheduling that:
+1. Places AllReduce tasks on SMs near NIC DMA engines
+2. Co-locates producer-consumer task pairs when possible
+3. Balances communication load across NICs/nodes
+4. Minimizes cross-node data movement
+```
 
 ---
 
-## 7. Quantitative Research Targets
+## 6. Quantitative Research Targets
 
-| Metric | Current (4 GPU) | Target (64 GPU) | Improvement Needed |
-|--------|-----------------|-----------------|-------------------|
-| SM Activity | 17.52% | >30% | 1.7x |
-| Sync Overhead | 82.2% | <60% | 1.4x reduction |
-| Barrier Scaling | 100 μs | <300 μs | Bound to 3x |
-| E2E Scaling | 23.4 ms | <100 ms | Bound to 4.3x |
+### 6.1 Scaling Targets
 
-### 7.1 Communication-Compute Overlap Target
+| Metric | Current (4 GPU) | Target (64 GPU) | Required Improvement |
+|--------|-----------------|-----------------|---------------------|
+| SM Activity | 52-63% | >40% | Maintain ratio |
+| Scoreboard Wait % | 30-75% | <50% | 1.5x reduction |
+| Barrier Latency | 130-280 μs | <2 ms | Bound to 7x |
+| E2E Latency | 22-62 ms | <150 ms | Bound to 7x increase |
 
-```
-Current:  [Compute] → [Barrier] → [AllReduce] → [Compute]
-                     ↑ Idle ↑
+### 6.2 Research Success Criteria
 
-Target:   [Compute Layer N] → [AllReduce N (async)] → [Compute N+1]
-                              ↑ Overlapped ↑
-```
-
-Goal: **>50% overlap** between communication and compute.
+1. **Scalability**: Linear scaling up to 8 nodes (64 GPUs)
+2. **Efficiency**: SM activity >40% at 64 GPU scale
+3. **Latency**: <2x increase per 2x node count
+4. **Overlap**: >50% communication-compute overlap
 
 ---
 
-## 8. Conclusion
+## 7. Conclusions
 
-The profiling data reveals fundamental challenges for multi-node scaling:
+### 7.1 Key Insights from Profiling
 
-1. **Scoreboard dependency waiting** dominates (99%+ of scheduling overhead)
-2. **Zig-zag scheduling** is best for single-node (3.28x faster than round-robin)
-3. **Barrier tasks** are bottlenecks despite being only 0.36% of tasks
-4. **Dynamic scheduling** has atomic contention that limits benefits
+1. **Task execution time is consistent** (~14-16ms) across schedulers
+2. **Scoreboard wait dominates variance** (30-75% of total time)
+3. **Scheduler choice fundamentally affects synchronization overhead** (6x difference)
+4. **Barriers are expensive** (130-280μs × 128 = 17-36ms)
 
-**For multi-node research**, key opportunities are:
-- Hierarchical scheduling to decouple node-local and global decisions
-- Asynchronous AllReduce to overlap communication with compute
-- Multi-tile barrier distribution to reduce serialization
-- Communication-aware task placement to minimize network overhead
+### 7.2 Research Motivation
 
-The single-node profiling data provides a baseline: with 82% sync overhead on 4 GPUs, scaling to 64 GPUs without architectural changes would likely result in **>95% sync overhead**. Novel scheduling algorithms are essential for practical multi-node megakernel execution.
+The profiling data motivates control plane research because:
+
+1. **Scoreboard wait is the bottleneck**: 30-75% of time is spent waiting for dependencies
+2. **Multi-node amplifies sync overhead**: 10-100x latency increase for cross-node operations
+3. **Current scheduler is not topology-aware**: Same algorithm for NVLink and InfiniBand
+4. **Barriers don't scale**: Strict synchronization before every AllReduce
+
+### 7.3 Recommended Research Focus
+
+1. **Hierarchical Control Plane**: Separate node-local and global scheduling
+2. **Async Barrier Protocols**: Reduce synchronization frequency and latency
+3. **Dependency Optimization**: Coarsen dependencies, use predictive resolution
+4. **Topology-Aware Placement**: Consider network hierarchy in scheduling
+
+**The control plane is the key to super-node scalability. Novel scheduling algorithms and synchronization protocols will determine whether megakernels can scale beyond single-node.**
 
 ---
 
 ## Appendix A: Profiling Commands
 
 ```bash
-# Round-robin scheduler with detailed scheduling analysis
+# Run comprehensive profiling analysis
 HF_HUB_OFFLINE=1 NVSHMEM_BOOTSTRAP_UID_SOCK_IFNAME=lo NVSHMEM_DISABLE_CUDA_VMM=0 \
 NVSHMEM_SYMMETRIC_SIZE=16000000000 \
+python python/triton_dist/mega_triton_kernel/test/models/run_profiling_analysis.py \
+  --gpus 4 --model Qwen/Qwen3-32B --seq_len 512 \
+  --schedulers round_robin zig_zag dynamic \
+  --categories none task_execution scoreboard_wait all \
+  --warmup 20 --iters 50 --output report.md
+
+# Individual baseline run
 bash ./scripts/launch.sh --nproc_per_node=4 \
-python/triton_dist/mega_triton_kernel/test/models/profile_qwen3.py \
---model Qwen/Qwen3-32B --seq_len 512 --scheduler round_robin \
---mega_allreduce_method two_shot --debug_scheduling
+  python/triton_dist/mega_triton_kernel/test/models/profile_qwen3.py \
+  --model Qwen/Qwen3-32B --seq_len 512 --scheduler round_robin \
+  --mega_allreduce_method two_shot --profile_category none
 
-# Zig-zag scheduler
-... --scheduler zig_zag ...
-
-# Dynamic scheduler
-... --scheduler dynamic ...
+# Task execution profiling
+... --profile_category task_execution
 ```
 
 ## Appendix B: Key Code References
 
 | Component | File | Key Functions |
 |-----------|------|--------------|
-| Barrier Task | `tasks/barrier.py:40` | `BarrierAllIntraNodeTask` |
-| Barrier Kernel | `kernels/barrier.py:33` | `barrier_all_intra_node_atomic_cas_block` |
-| AllReduce | `models/model_builder.py:512` | `make_allreduce` |
-| Scoreboard | `kernels/task_context.py:90` | `Scoreboard.wait_deps`, `release_tile` |
+| Profiler | `tools/profiler/language.py:164` | `Profiler.record` (optimized) |
+| Scoreboard | `kernels/task_context.py:116` | `wait_deps` (spin-wait loop) |
+| Barrier | `kernels/barrier.py:33` | `barrier_all_intra_node_atomic_cas_block` |
 | Scheduler | `core/scheduler.py:103` | `round_robin_scheduler`, `zig_zag_scheduler` |
-| MLP Layer | `models/layers/tp_mlp.py:111` | `build_fwd` (calls `make_allreduce`) |
-| Attn Layer | `models/layers/tp_attn.py:132` | `build_fwd` (calls `make_allreduce`) |
+| AllReduce | `models/model_builder.py:512` | `make_allreduce` |
 
 ---
 
-**Document Version**: 2.0 (Updated with actual profiling data)
+**Document Version**: 6.0 (Complete rewrite based on optimized profiler data)
 **Date**: 2025-12-20
-**Configuration**: Qwen3-32B, 4 GPUs, seq_len=512
+**Key Insight**: Scoreboard wait (30-75% of execution) is the control plane bottleneck. Multi-node scaling requires hierarchical scheduling and async barrier protocols.

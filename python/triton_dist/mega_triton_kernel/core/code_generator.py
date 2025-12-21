@@ -22,11 +22,34 @@
 # SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 #
 ################################################################################
-from typing import List, Dict, Tuple
+from typing import List, Dict, Tuple, Optional
 import textwrap
+from enum import Enum
 from .registry import registry
 from .task_base import TaskBase, CodeGenKey
 from dataclasses import dataclass
+
+
+class ProfileCategory(Enum):
+    """Categories for selective profiling to reduce overhead.
+
+    When profiling ALL categories simultaneously, overhead is ~2x.
+    By profiling one category at a time, overhead is significantly reduced.
+
+    Categories:
+        ALL: Profile everything (high overhead, for comprehensive analysis)
+        TASK_EXECUTION: Profile only actual task execution times
+        SCOREBOARD_WAIT: Profile only dependency waiting times
+        TASK_FETCH: Profile only task fetch times
+        WQ_ATOMIC: Profile only work queue atomic operations (dynamic scheduler)
+        NONE: Disable all profiling (for baseline timing)
+    """
+    ALL = "all"
+    TASK_EXECUTION = "task_execution"
+    SCOREBOARD_WAIT = "scoreboard_wait"
+    TASK_FETCH = "task_fetch"
+    WQ_ATOMIC = "wq_atomic"
+    NONE = "none"
 
 
 @dataclass
@@ -34,6 +57,7 @@ class CodeGenOptions:
     enable_profiling: bool = False
     enable_runtime_scheduler: bool = False
     enalbe_task_prefetch: bool = False
+    profile_category: ProfileCategory = ProfileCategory.ALL
 
 
 def make_mega_kernel_src(tasks_dispatch_code: str, task_types_and_str: Dict[int, str],
@@ -65,6 +89,14 @@ def make_mega_kernel_src(tasks_dispatch_code: str, task_types_and_str: Dict[int,
     enable_profiling = codegen_options.enable_profiling
     enalbe_task_prefetch = codegen_options.enalbe_task_prefetch
     enable_runtime_scheduler = codegen_options.enable_runtime_scheduler
+    profile_category = codegen_options.profile_category
+
+    # Selective profiling: only profile the selected category to reduce overhead
+    profile_all = enable_profiling and profile_category == ProfileCategory.ALL
+    profile_task_exec = enable_profiling and profile_category in (ProfileCategory.ALL, ProfileCategory.TASK_EXECUTION)
+    profile_scoreboard_wait = enable_profiling and profile_category in (ProfileCategory.ALL, ProfileCategory.SCOREBOARD_WAIT)
+    profile_task_fetch = enable_profiling and profile_category in (ProfileCategory.ALL, ProfileCategory.TASK_FETCH)
+    profile_wq_atomic = enable_profiling and profile_category in (ProfileCategory.ALL, ProfileCategory.WQ_ATOMIC)
 
     src = f"""
 import triton
@@ -137,9 +169,9 @@ def MEGA_TRITON_KERNEL(
     {(
     f'''
     num_tasks = tl.load(num_tasks_per_wq + 0)
-    {"profiler = profiler.record(is_start=True, task_type=" + str(wq_atomic_add_task_type) + ")" if enable_profiling else ""}
+    {"profiler = profiler.record(is_start=True, task_type=" + str(wq_atomic_add_task_type) + ")" if profile_wq_atomic else ""}
     cur_task_idx = tl.atomic_add(work_queue_start, 1, scope="gpu", sem="release")
-    {"profiler = profiler.record(is_start=False, task_type=" + str(wq_atomic_add_task_type) + ")" if enable_profiling else ""}
+    {"profiler = profiler.record(is_start=False, task_type=" + str(wq_atomic_add_task_type) + ")" if profile_wq_atomic else ""}
     ''' if enable_runtime_scheduler else
     '''
     num_tasks = tl.load(num_tasks_per_wq + sm_id)
@@ -151,9 +183,9 @@ def MEGA_TRITON_KERNEL(
     if cur_task_idx >= num_tasks:
         return
 
-    {f"profiler = profiler.record(is_start=True, task_type={task_fetch_task_type})" if enable_profiling else ""}
+    {f"profiler = profiler.record(is_start=True, task_type={task_fetch_task_type})" if profile_task_fetch else ""}
     cur_task_base_info = FETCH_TASK(work_queues, cur_task_idx, INT_PER_TASK, NUM_SMS, MAX_NUM_TENSOR_DIMS, ENABLE_RUNTIME_SCHEDUER={enable_runtime_scheduler})
-    {f"profiler = profiler.record(is_start=False, task_type={task_fetch_task_type})" if enable_profiling else ""}
+    {f"profiler = profiler.record(is_start=False, task_type={task_fetch_task_type})" if profile_task_fetch else ""}
     nxt_task_base_info = cur_task_base_info
     nxt_task_idx = cur_task_idx
 
@@ -161,39 +193,39 @@ def MEGA_TRITON_KERNEL(
 
         {(
         f'''
-        {"profiler = profiler.record(is_start=True, task_type=" + str(wq_atomic_add_task_type) + ")" if enable_profiling and enable_runtime_scheduler else ""}
+        {"profiler = profiler.record(is_start=True, task_type=" + str(wq_atomic_add_task_type) + ")" if profile_wq_atomic and enable_runtime_scheduler else ""}
         {'nxt_task_idx = tl.atomic_add(work_queue_start, 1, scope="gpu", sem="release")' if enable_runtime_scheduler else 'nxt_task_idx = cur_task_idx + 1'}
-        {"profiler = profiler.record(is_start=False, task_type=" + str(wq_atomic_add_task_type) + ")" if enable_profiling and enable_runtime_scheduler else ""}
+        {"profiler = profiler.record(is_start=False, task_type=" + str(wq_atomic_add_task_type) + ")" if profile_wq_atomic and enable_runtime_scheduler else ""}
         if nxt_task_idx < num_tasks:
-            {"profiler = profiler.record(is_start=True, task_type=" + str(task_fetch_task_type) + ")" if enable_profiling else ""}
+            {"profiler = profiler.record(is_start=True, task_type=" + str(task_fetch_task_type) + ")" if profile_task_fetch else ""}
             nxt_task_base_info = FETCH_TASK(work_queues, nxt_task_idx, INT_PER_TASK, NUM_SMS, MAX_NUM_TENSOR_DIMS, ENABLE_RUNTIME_SCHEDUER={enable_runtime_scheduler})
-            {"profiler = profiler.record(is_start=False, task_type=" + str(task_fetch_task_type) + ")" if enable_profiling else ""}
+            {"profiler = profiler.record(is_start=False, task_type=" + str(task_fetch_task_type) + ")" if profile_task_fetch else ""}
         ''' if enalbe_task_prefetch else ''
         )}
 
         task_type = cur_task_base_info.task_type
 
         # task kernel need to set signal for each tile
-        {f"profiler = profiler.record(is_start=True, task_type={scoreboard_wait_deps_task_type})" if enable_profiling else ""}
+        {f"profiler = profiler.record(is_start=True, task_type={scoreboard_wait_deps_task_type})" if profile_scoreboard_wait else ""}
         scoreboard.wait_deps(cur_task_base_info)
-        {f"profiler = profiler.record(is_start=False, task_type={scoreboard_wait_deps_task_type})" if enable_profiling else ""}
+        {f"profiler = profiler.record(is_start=False, task_type={scoreboard_wait_deps_task_type})" if profile_scoreboard_wait else ""}
 
         #### run task ####
         task_base_info = cur_task_base_info
-        {"profiler = profiler.record(is_start=True, task_type=task_type)" if enable_profiling else ""}
+        {"profiler = profiler.record(is_start=True, task_type=task_type)" if profile_task_exec else ""}
 {textwrap.indent(tasks_dispatch_code.strip(), '        ')}
-        {"profiler = profiler.record(is_start=False, task_type=task_type)" if enable_profiling else ""}
+        {"profiler = profiler.record(is_start=False, task_type=task_type)" if profile_task_exec else ""}
 
         # nxt task
         {(
         f'''
-        {"profiler = profiler.record(is_start=True, task_type=" + str(wq_atomic_add_task_type) + ")" if enable_profiling and enable_runtime_scheduler else ""}
+        {"profiler = profiler.record(is_start=True, task_type=" + str(wq_atomic_add_task_type) + ")" if profile_wq_atomic and enable_runtime_scheduler else ""}
         {'cur_task_idx = tl.atomic_add(work_queue_start, 1, scope="gpu", sem="release")' if enable_runtime_scheduler else 'cur_task_idx = cur_task_idx + 1'}
-        {"profiler = profiler.record(is_start=False, task_type=" + str(wq_atomic_add_task_type) + ")" if enable_profiling and enable_runtime_scheduler else ""}
+        {"profiler = profiler.record(is_start=False, task_type=" + str(wq_atomic_add_task_type) + ")" if profile_wq_atomic and enable_runtime_scheduler else ""}
         if cur_task_idx < num_tasks:
-            {"profiler = profiler.record(is_start=True, task_type=" + str(task_fetch_task_type) + ")" if enable_profiling else ""}
+            {"profiler = profiler.record(is_start=True, task_type=" + str(task_fetch_task_type) + ")" if profile_task_fetch else ""}
             cur_task_base_info = FETCH_TASK(work_queues, cur_task_idx, INT_PER_TASK, NUM_SMS, MAX_NUM_TENSOR_DIMS, ENABLE_RUNTIME_SCHEDUER={enable_runtime_scheduler})
-            {"profiler = profiler.record(is_start=False, task_type=" + str(task_fetch_task_type) + ")" if enable_profiling else ""}
+            {"profiler = profiler.record(is_start=False, task_type=" + str(task_fetch_task_type) + ")" if profile_task_fetch else ""}
         ''' if not enalbe_task_prefetch else
         '''
         cur_task_base_info = nxt_task_base_info

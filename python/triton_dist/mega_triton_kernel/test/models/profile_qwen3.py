@@ -97,6 +97,15 @@ def parse_args():
                         help="Enable detailed scheduling debug output")
     parser.add_argument("--debug_verbose", action="store_true",
                         help="Enable verbose debug output for all operations")
+    parser.add_argument("--profile_category", type=str, default="all",
+                        choices=["all", "task_execution", "scoreboard_wait", "task_fetch", "wq_atomic", "none"],
+                        help="Profile only specific category to reduce overhead. "
+                             "'all' profiles everything (~2x overhead), "
+                             "'task_execution' profiles only task execution times, "
+                             "'scoreboard_wait' profiles only dependency waiting, "
+                             "'task_fetch' profiles only task fetch, "
+                             "'wq_atomic' profiles work queue atomic ops (dynamic scheduler), "
+                             "'none' disables profiling for baseline timing")
 
     return parser.parse_args()
 
@@ -1054,6 +1063,7 @@ def run_profiled_benchmark(args, scheduler, rank, world_size, local_world_size, 
         enable_profiling=True,
         enable_runtime_scheduler=enable_runtime_scheduler,
         scheduling_strategy=scheduling_strategy,
+        profile_category=args.profile_category,
     )
 
     model = DenseModel(batch_size, model_config, builder, build_lm_head=True)

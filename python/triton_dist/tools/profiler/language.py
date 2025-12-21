@@ -165,8 +165,9 @@ class Profiler:
         if self.ENABLE_PROFILING:
             # Note: Removed membar() calls to avoid deadlock when profiling around atomic operations
             # The leader thread records independently without requiring CTA-wide synchronization
+            # Only the leader thread does any work to minimize profiling overhead
             if self.is_leader:
                 entry = self.get_profile_entry(is_start, task_type)
                 st(self.buffer, entry)
-            self.buffer += self.stride
+                self.buffer += self.stride  # Only leader advances buffer pointer
         return self

@@ -29,7 +29,7 @@ import os
 import nvshmem
 import nvshmem.core
 
-from ..core.code_generator import CodeGenerator, CodeGenOptions
+from ..core.code_generator import CodeGenerator, CodeGenOptions, ProfileCategory
 from ..core.registry import registry
 from ..core.task_base import TaskBase, DeviceProp, TaskDependency, TaskIDManager, MAX_NUM_TENSOR_DIMS
 from ..core.builder import TaskBuilderBase
@@ -88,7 +88,7 @@ class ModelBuilder:
 
     def __init__(self, rank=0, world_size=1, local_world_size=1, num_warps=4, enable_profiling=False,
                  enable_dep_opt=True, enable_runtime_scheduler=False, allreduce_method="auto",
-                 scheduling_strategy="round_robin"):
+                 scheduling_strategy="round_robin", profile_category="all"):
         self.reset()
         self._registry = registry
         self._code_generator = CodeGenerator()
@@ -161,8 +161,14 @@ class ModelBuilder:
             self._scheduling_strategy = SchedulingStrategy(scheduling_strategy)
         else:
             self._scheduling_strategy = scheduling_strategy
+        # Convert string to ProfileCategory enum if needed
+        if isinstance(profile_category, str):
+            self._profile_category = ProfileCategory(profile_category)
+        else:
+            self._profile_category = profile_category
         self._codegen_options = CodeGenOptions(enable_profiling=enable_profiling,
-                                               enable_runtime_scheduler=enable_runtime_scheduler)
+                                               enable_runtime_scheduler=enable_runtime_scheduler,
+                                               profile_category=self._profile_category)
         self.task_types_to_str = None
         self._graph = Graph()
 
